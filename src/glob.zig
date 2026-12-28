@@ -72,15 +72,63 @@ fn findFirstBraceGroup(pattern: []const u8) ?BraceGroup {
     return null;
 }
 
+/// Remembers which (pattern suffix, text suffix) pairs starting at a wildcard
+/// are known not to match. Without it, every extra `*` multiplies the number of
+/// ways the same suffixes are retried.
+const Failures = struct {
+    const capacity_bits = 1024 * 64;
+
+    words: [capacity_bits / 64]u64,
+    text_states: usize,
+    enabled: bool,
+
+    fn init(self: *Failures, pattern: []const u8, text: []const u8) void {
+        self.text_states = text.len + 1;
+        const bits = (pattern.len + 1) * self.text_states;
+        self.enabled = bits <= capacity_bits;
+        if (self.enabled) @memset(self.words[0 .. (bits + 63) / 64], 0);
+    }
+
+    fn index(self: *const Failures, pattern: []const u8, text: []const u8) usize {
+        return pattern.len * self.text_states + text.len;
+    }
+
+    fn contains(self: *const Failures, state: usize) bool {
+        return self.words[state / 64] & (@as(u64, 1) << @intCast(state % 64)) != 0;
+    }
+
+    fn add(self: *Failures, state: usize) void {
+        self.words[state / 64] |= @as(u64, 1) << @intCast(state % 64);
+    }
+};
+
 fn matchInner(pattern: []const u8, text: []const u8) bool {
+    var failures: Failures = undefined;
+    failures.init(pattern, text);
+    return matchFrom(&failures, pattern, text);
+}
+
+fn matchFrom(failures: *Failures, pattern: []const u8, text: []const u8) bool {
+    if (!failures.enabled or pattern.len == 0 or pattern[0] != '*') {
+        return matchStep(failures, pattern, text);
+    }
+
+    const state = failures.index(pattern, text);
+    if (failures.contains(state)) return false;
+    if (matchStep(failures, pattern, text)) return true;
+    failures.add(state);
+    return false;
+}
+
+fn matchStep(failures: *Failures, pattern: []const u8, text: []const u8) bool {
     if (pattern.len == 0) return text.len == 0;
 
     if (std.mem.startsWith(u8, pattern, "**/")) {
-        if (matchInner(pattern[3..], text)) return true;
+        if (matchFrom(failures, pattern[3..], text)) return true;
 
         var i: usize = 0;
         while (i < text.len) : (i += 1) {
-            if (text[i] == '/' and matchInner(pattern[3..], text[i + 1 ..])) {
+            if (text[i] == '/' and matchFrom(failures, pattern[3..], text[i + 1 ..])) {
                 return true;
             }
         }
@@ -89,22 +137,22 @@ fn matchInner(pattern: []const u8, text: []const u8) bool {
     }
 
     if (std.mem.startsWith(u8, pattern, "**")) {
-        if (matchInner(pattern[2..], text)) return true;
+        if (matchFrom(failures, pattern[2..], text)) return true;
 
         var i: usize = 0;
         while (i < text.len) : (i += 1) {
-            if (matchInner(pattern[2..], text[i + 1 ..])) return true;
+            if (matchFrom(failures, pattern[2..], text[i + 1 ..])) return true;
         }
 
         return false;
     }
 
     if (pattern[0] == '*') {
-        if (matchInner(pattern[1..], text)) return true;
+        if (matchFrom(failures, pattern[1..], text)) return true;
 
         var i: usize = 0;
         while (i < text.len and text[i] != '/') : (i += 1) {
-            if (matchInner(pattern[1..], text[i + 1 ..])) return true;
+            if (matchFrom(failures, pattern[1..], text[i + 1 ..])) return true;
         }
 
         return false;
@@ -113,22 +161,22 @@ fn matchInner(pattern: []const u8, text: []const u8) bool {
     if (text.len == 0) return false;
 
     if (pattern[0] == '?') {
-        return text[0] != '/' and matchInner(pattern[1..], text[1..]);
+        return text[0] != '/' and matchFrom(failures, pattern[1..], text[1..]);
     }
 
     if (pattern[0] == '\\') {
-        if (pattern.len < 2) return text[0] == '\\' and matchInner(pattern[1..], text[1..]);
-        return pattern[1] == text[0] and matchInner(pattern[2..], text[1..]);
+        if (pattern.len < 2) return text[0] == '\\' and matchFrom(failures, pattern[1..], text[1..]);
+        return pattern[1] == text[0] and matchFrom(failures, pattern[2..], text[1..]);
     }
 
     if (pattern[0] == '[') {
         if (matchCharClass(pattern, text[0])) |result| {
-            return result.matched and matchInner(pattern[result.next_pattern_index..], text[1..]);
+            return result.matched and matchFrom(failures, pattern[result.next_pattern_index..], text[1..]);
         }
     }
 
     if (pattern[0] == text[0]) {
-        return matchInner(pattern[1..], text[1..]);
+        return matchFrom(failures, pattern[1..], text[1..]);
     }
 
     return false;

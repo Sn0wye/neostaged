@@ -40,3 +40,10 @@ test "glob brace expansion" {
 
     try std.testing.expect(glob.match("**/*.{js, ts}", "src/index.ts"));
 }
+
+test "glob with many wildcards does not backtrack exponentially" {
+    const text: [200]u8 = @splat('a');
+    try std.testing.expect(!glob.match("**/*a*a*a*a*a*a*a*a*a*a*a*a*b", &text));
+    try std.testing.expect(glob.match("**/*a*a*a*a*a*a*a*a*a*a*a*a*b", text ++ "b"));
+    try std.testing.expect(!glob.match("**/a/**/a/**/a/**/a/**/a/**/a/**/b", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c"));
+}
