@@ -28,6 +28,69 @@ fn gitRun(
     };
 }
 
+/// Like `gitRun`, but feeds `input` to the child's stdin. The input is written
+/// from its own thread so a child that blocks on a full stdout or stderr pipe
+/// cannot deadlock against us.
+fn gitRunInput(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    repo_root: []const u8,
+    argv: []const []const u8,
+    input: []const u8,
+) !CaptureResult {
+    var full_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer full_argv.deinit(allocator);
+
+    try full_argv.append(allocator, "git");
+    try full_argv.appendSlice(allocator, argv);
+
+    var child = try std.process.spawn(io, .{
+        .argv = full_argv.items,
+        .cwd = .{ .path = repo_root },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .create_no_window = true,
+    });
+    defer child.kill(io);
+
+    const stdin = child.stdin.?;
+    child.stdin = null;
+    const writer = std.Thread.spawn(.{}, writeInput, .{ io, stdin, input }) catch |err| {
+        stdin.close(io);
+        return err;
+    };
+    defer writer.join();
+
+    var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var reader: std.Io.File.MultiReader = undefined;
+    reader.init(allocator, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer reader.deinit();
+
+    while (reader.fill(4096, .none)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try reader.checkAnyError();
+
+    const term = try child.wait(io);
+
+    const stdout = try reader.toOwnedSlice(0);
+    errdefer allocator.free(stdout);
+
+    return .{
+        .stdout = stdout,
+        .stderr = try reader.toOwnedSlice(1),
+        .term = term,
+    };
+}
+
+fn writeInput(io: std.Io, stdin: std.Io.File, input: []const u8) void {
+    defer stdin.close(io);
+    // A child that exits early closes the pipe; its exit status reports why.
+    stdin.writeStreamingAll(io, input) catch {};
+}
+
 pub const CaptureResult = struct {
     stdout: []const u8,
     stderr: []const u8,
@@ -187,6 +250,34 @@ pub fn snapshotPartiallyStaged(
 
 fn stagedBlobSpec(allocator: std.mem.Allocator, file: []const u8) ![]const u8 {
     return std.fmt.allocPrint(allocator, ":{s}", .{file});
+}
+
+/// Stages the worktree state of `files`, including deletions. `git add` matches
+/// every pathspec against every index entry, which is quadratic for large
+/// commits, and treats names such as `[id].ts` as globs. `update-index` looks
+/// each path up directly and literally.
+pub fn stageFiles(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    repo_root: []const u8,
+    files: [][]const u8,
+) !CaptureResult {
+    var input: std.ArrayListUnmanaged(u8) = .empty;
+    defer input.deinit(allocator);
+
+    for (files) |file| {
+        try input.appendSlice(allocator, file);
+        try input.append(allocator, 0);
+    }
+
+    return gitRunInput(io, allocator, repo_root, &.{
+        "update-index",
+        "--add",
+        "--remove",
+        "--ignore-skip-worktree-entries",
+        "-z",
+        "--stdin",
+    }, input.items);
 }
 
 pub fn discardWorktreeChanges(
