@@ -8,6 +8,7 @@ const glob = @import("glob.zig");
 const git = @import("git.zig");
 const spinner = @import("spinner.zig");
 const summary = @import("summary.zig");
+const process_io = @import("process_io.zig");
 
 const files_placeholder = "{files}";
 const nofiles_placeholder = "{nofiles}";
@@ -679,11 +680,30 @@ const Failure = struct {
 };
 
 fn gitRepoRoot(io: std.Io, allocator: std.mem.Allocator, cwd: []const u8) ![]const u8 {
-    const result = try runCapture(io, allocator, &[_][]const u8{
-        "git",
-        "rev-parse",
-        "--show-toplevel",
-    }, cwd);
+    const argv = [_][]const u8{ "git", "rev-parse", "--show-toplevel" };
+
+    // Hooks in a linked worktree run with GIT_DIR set, which makes git report
+    // the current directory as the top level. Look the repository up from the
+    // directory first, unless the caller also chose the worktree.
+    var environ = try process_io.currentEnviron().createMap(allocator);
+    defer environ.deinit();
+    if (environ.get("GIT_DIR") != null and environ.get("GIT_WORK_TREE") == null) {
+        _ = environ.swapRemove("GIT_DIR");
+
+        const found = try std.process.run(allocator, io, .{
+            .argv = &argv,
+            .cwd = .{ .path = cwd },
+            .environ_map = &environ,
+        });
+        defer allocator.free(found.stdout);
+        defer allocator.free(found.stderr);
+
+        if (found.term == .exited and found.term.exited == 0) {
+            return try allocator.dupe(u8, std.mem.trim(u8, found.stdout, " \n\r\t"));
+        }
+    }
+
+    const result = try runCapture(io, allocator, &argv, cwd);
     defer result.deinit(allocator);
 
     if (result.term != .exited or result.term.exited != 0) {
